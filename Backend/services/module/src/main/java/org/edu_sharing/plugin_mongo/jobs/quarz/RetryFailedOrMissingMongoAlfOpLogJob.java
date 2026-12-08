@@ -2,6 +2,7 @@ package org.edu_sharing.plugin_mongo.jobs.quarz;
 
 
 import lombok.extern.slf4j.Slf4j;
+import org.alfresco.repo.security.authentication.AuthenticationUtil;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLog;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogData;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogRetryHandler;
@@ -71,9 +72,17 @@ public class RetryFailedOrMissingMongoAlfOpLogJob extends AbstractJobMapAnnotati
             sampleValue = "1000")
     protected int maxPerRun = 1000;
 
+    /**
+     * The Quartz worker thread has no Alfresco authentication, but the retry handlers call secured
+     * Alfresco services (e.g. {@code NodeService.exists}), which fail without a SecureContext.
+     * Therefore the retries run as the system user.
+     */
     @Override
     protected void executeInternal(JobExecutionContext jobExecutionContext) {
-        retryOldEntries();
+        AuthenticationUtil.runAsSystem(() -> {
+            retryOldEntries();
+            return null;
+        });
     }
 
     /**

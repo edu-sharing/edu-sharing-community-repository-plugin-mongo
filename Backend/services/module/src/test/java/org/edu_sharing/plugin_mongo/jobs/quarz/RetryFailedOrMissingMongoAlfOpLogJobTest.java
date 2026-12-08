@@ -1,5 +1,6 @@
 package org.edu_sharing.plugin_mongo.jobs.quarz;
 
+import org.alfresco.repo.security.authentication.AuthenticationUtil;
 import org.bson.Document;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLog;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogData;
@@ -19,11 +20,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -203,5 +206,26 @@ class RetryFailedOrMissingMongoAlfOpLogJobTest {
         // Assert
         verify(personHandler, times(2)).retry(any());
         verify(mongoTemplate, times(2)).remove(any(Query.class), eq("mongo_alf_oplog"));
+    }
+
+    @Test
+    void executeInternalRunsRetriesAsSystemUser() {
+        // Arrange
+        Document a = doc("a");
+        mapAs(a, new DeletePersonMongoAlfOpLogData("n", "u"));
+        when(mongoTemplate.find(any(Query.class), eq(Document.class), eq("mongo_alf_oplog")))
+                .thenReturn(List.of(a));
+        AtomicReference<String> runAsUser = new AtomicReference<>();
+        doAnswer(invocation -> {
+            runAsUser.set(AuthenticationUtil.getRunAsUser());
+            return null;
+        }).when(personHandler).retry(any());
+
+        // Act
+        job.executeInternal(null);
+
+        // Assert
+        verify(personHandler, times(1)).retry(any());
+        assertEquals(AuthenticationUtil.getSystemUserName(), runAsUser.get());
     }
 }
