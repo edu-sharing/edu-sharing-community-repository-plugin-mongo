@@ -8,6 +8,7 @@ import org.alfresco.repo.policy.JavaBehaviour;
 import org.alfresco.repo.policy.PolicyComponent;
 import org.alfresco.service.cmr.repository.NodeRef;
 import org.alfresco.service.cmr.repository.NodeService;
+import org.alfresco.service.cmr.repository.StoreRef;
 import org.alfresco.service.namespace.QName;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogData;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogRetryHandler;
@@ -62,7 +63,7 @@ public class MongodbMapDeleteOpLogProducer implements MongoAlfOpLogRetryHandler<
             return;
         }
 
-        if(nodeService.exists(new NodeRef(data.getNodeId()))){
+        if(nodeService.exists(new NodeRef(StoreRef.STORE_REF_WORKSPACE_SPACESSTORE, data.getNodeId()))){
             log.warn("Node {} does exist, skipping delete action!", data.getNodeId());
             return;
         }
