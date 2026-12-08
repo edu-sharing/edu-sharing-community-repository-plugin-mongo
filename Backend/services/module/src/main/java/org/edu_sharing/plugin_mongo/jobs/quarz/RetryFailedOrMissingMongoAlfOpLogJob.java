@@ -4,15 +4,16 @@ package org.edu_sharing.plugin_mongo.jobs.quarz;
 import lombok.extern.slf4j.Slf4j;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLog;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogData;
-import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogRepository;
 import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogRetryHandler;
 import org.edu_sharing.repository.server.jobs.quartz.AbstractJobMapAnnotationParams;
 import org.edu_sharing.repository.server.jobs.quartz.annotation.JobDescription;
 import org.edu_sharing.repository.server.jobs.quartz.annotation.JobFieldDescription;
 import org.quartz.JobExecutionContext;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
 
 import java.util.Date;
 import java.util.List;
@@ -50,8 +51,11 @@ import java.util.stream.Collectors;
 @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
 public class RetryFailedOrMissingMongoAlfOpLogJob extends AbstractJobMapAnnotationParams {
 
+    static final String COLLECTION = "mongo_alf_oplog";
+    static final int BATCH_SIZE = 1000;
+
     @Autowired
-    private MongoAlfOpLogRepository mongoAlfOpLogRepository;
+    private MongoTemplate mongoTemplate;
 
     @Autowired
     private List<MongoAlfOpLogRetryHandler<?>> retryHandlers;
@@ -61,32 +65,91 @@ public class RetryFailedOrMissingMongoAlfOpLogJob extends AbstractJobMapAnnotati
             sampleValue = "216000000")
     protected int minTimeOffset = 6*60*60*1000;
 
+    @JobFieldDescription(
+            description = "Maximum number of retry attempts (handler invocations, successful or failed) per run. " +
+                    "The remaining entries are processed in the next run. A value <= 0 means unlimited. The default is 1000",
+            sampleValue = "1000")
+    protected int maxPerRun = 1000;
 
     @Override
     protected void executeInternal(JobExecutionContext jobExecutionContext) {
-        Pageable pageable = Pageable.ofSize(1000);
+        retryOldEntries();
+    }
+
+    /**
+     * Reads the oplog collection in batches as raw documents (cursor on {@code _id}), so that a single
+     * document which cannot be mapped does not abort the whole run. Unmappable documents and documents
+     * without a retry handler are logged and left in the collection; they do not count against
+     * {@link #maxPerRun}, as they do not invoke a handler.
+     * <p>
+     * At most {@link #maxPerRun} retry attempts are made per run (<= 0 means unlimited), to throttle the load
+     * caused by the handlers (e.g. an Elasticsearch delete_by_query per entry). Known risk: entries at the
+     * beginning (ordered by {@code _id}) that fail permanently consume budget in every run and can starve
+     * the entries behind them.
+     */
+    void retryOldEntries() {
         int succeeded = 0;
         int failed = 0;
+        int unmappable = 0;
         int total = 0;
+        int attempts = 0;
+        boolean limited = maxPerRun > 0;
+        boolean limitReached = false;
 
-        Map<? extends Class<?>, ? extends MongoAlfOpLogRetryHandler<?>> mappedRetryHandlers = retryHandlers.stream()
+        Map<Class<?>, MongoAlfOpLogRetryHandler<?>> mappedRetryHandlers = retryHandlers.stream()
                 .collect(Collectors.toMap(MongoAlfOpLogRetryHandler::getRetryableType, x -> x));
 
-
-        Page<MongoAlfOpLog> oplogs;
-        do {
-            oplogs = mongoAlfOpLogRepository.findAllByTimestampBefore(new Date(System.currentTimeMillis() - minTimeOffset), pageable);
-            if(oplogs.isEmpty()){
+        Date cutoff = new Date(System.currentTimeMillis() - minTimeOffset);
+        Object lastId = null;
+        batches:
+        while (true) {
+            if (limited && attempts >= maxPerRun) {
+                // never query with limit 0, which MongoDB treats as "no limit"
+                limitReached = true;
+                break;
+            }
+            int batchLimit = limited ? Math.min(BATCH_SIZE, maxPerRun - attempts) : BATCH_SIZE;
+            Criteria criteria = Criteria.where("timestamp").lt(cutoff);
+            if (lastId != null) {
+                criteria = criteria.and("_id").gt(lastId);
+            }
+            Query query = new Query(criteria).with(Sort.by(Sort.Direction.ASC, "_id")).limit(batchLimit);
+            List<org.bson.Document> batch = mongoTemplate.find(query, org.bson.Document.class, COLLECTION);
+            if (batch.isEmpty()) {
                 break;
             }
 
-            for (MongoAlfOpLog oplog : oplogs) {
+            for (org.bson.Document raw : batch) {
+                if (limited && attempts >= maxPerRun) {
+                    limitReached = true;
+                    break batches;
+                }
+                total++;
+                lastId = raw.get("_id");
+                MongoAlfOpLog oplog;
+                try {
+                    oplog = mongoTemplate.getConverter().read(MongoAlfOpLog.class, raw);
+                } catch (Exception e) {
+                    unmappable++;
+                    Object dataClass = raw.get("data") instanceof org.bson.Document
+                            ? ((org.bson.Document) raw.get("data")).get("_class") : null;
+                    log.error("Cannot map oplog {} (data._class={}), leaving it in place: {}",
+                            lastId, dataClass, e.getMessage(), e);
+                    continue;
+                }
                 try {
                     MongoAlfOpLogData data = oplog.getData();
+                    MongoAlfOpLogRetryHandler<?> handler = data == null ? null : mappedRetryHandlers.get(data.getClass());
+                    if (handler == null) {
+                        failed++;
+                        log.error("No retry handler for oplog {} with data type {}, leaving it in place",
+                                oplog.getId(), data == null ? null : data.getClass().getName());
+                        continue;
+                    }
                     log.info("Retrying oplog {} with data {}", oplog.getId(), data);
-                    MongoAlfOpLogRetryHandler<?> mongoAlfOpLogRetryHandler = mappedRetryHandlers.get(data.getClass());
-                    mongoAlfOpLogRetryHandler.retry(data);
-                    mongoAlfOpLogRepository.delete(oplog);
+                    attempts++;
+                    handler.retry(data);
+                    mongoTemplate.remove(new Query(Criteria.where("_id").is(lastId)), COLLECTION);
                     succeeded++;
                 } catch (Exception e) {
                     log.error("Error on retrying oplog {}: {}", oplog.getId(), e.getMessage(), e);
@@ -94,9 +157,14 @@ public class RetryFailedOrMissingMongoAlfOpLogJob extends AbstractJobMapAnnotati
                 }
             }
 
-            pageable = pageable.next();
+            if (batch.size() < batchLimit) {
+                break;
+            }
         }
-        while (true);
-        log.info("Finished retrying {} oplogs, with {} succeeded and {} failed jobs", total, succeeded, failed);
+        if (limitReached) {
+            log.info("Reached the limit of {} retry attempts per run, the remaining oplogs are processed in the next run", maxPerRun);
+        }
+        log.info("Finished retrying {} oplogs, with {} succeeded, {} failed and {} unmappable",
+                total, succeeded, failed, unmappable);
     }
 }
