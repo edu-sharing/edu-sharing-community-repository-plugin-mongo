@@ -19,6 +19,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.context.annotation.*;
 import org.springframework.core.type.filter.AnnotationTypeFilter;
+import org.springframework.core.type.filter.AssignableTypeFilter;
+import org.edu_sharing.plugin_mongo.oplog.MongoAlfOpLogData;
 import org.springframework.data.mongodb.MongoDatabaseFactory;
 import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.config.AbstractMongoClientConfiguration;
@@ -44,6 +46,33 @@ public class MongoDbConfiguration extends AbstractMongoClientConfiguration {
     @Override
     protected boolean autoIndexCreation() {
         return true;
+    }
+
+    /**
+     * Registers all concrete {@link MongoAlfOpLogData} implementations in addition to the default
+     * entity set (which only covers this package). Their type aliases are otherwise only known to the
+     * mapping context after the first write in the same JVM, so reading persisted oplog entries after a
+     * restart would fail with a MappingInstantiationException (NO_CONSTRUCTOR on the interface).
+     */
+    @NotNull
+    @Override
+    protected Set<Class<?>> getInitialEntitySet() throws ClassNotFoundException {
+        Set<Class<?>> entities = new HashSet<>(super.getInitialEntitySet());
+        entities.addAll(scanOpLogDataTypes());
+        return entities;
+    }
+
+    static Set<Class<?>> scanOpLogDataTypes() throws ClassNotFoundException {
+        // The default candidate check (concrete, independent classes only) already excludes interfaces and abstract classes
+        ClassPathScanningCandidateComponentProvider scanner = new ClassPathScanningCandidateComponentProvider(false);
+        scanner.addIncludeFilter(new AssignableTypeFilter(MongoAlfOpLogData.class));
+        Set<Class<?>> types = new HashSet<>();
+        for (BeanDefinition beanDefinition : scanner.findCandidateComponents("org.edu_sharing.plugin_mongo")) {
+            types.add(Class.forName(beanDefinition.getBeanClassName(), false, MongoDbConfiguration.class.getClassLoader()));
+        }
+        log.info("Registered {} MongoAlfOpLogData types as initial mapping entities: {}", types.size(),
+                types.stream().map(Class::getName).sorted().collect(java.util.stream.Collectors.toList()));
+        return types;
     }
 
     @NotNull
