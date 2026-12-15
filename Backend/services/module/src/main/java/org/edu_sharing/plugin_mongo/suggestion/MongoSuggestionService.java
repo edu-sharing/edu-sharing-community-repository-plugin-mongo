@@ -42,6 +42,8 @@ public class MongoSuggestionService implements SuggestionService, MongodbIoDelet
         put(DataTypeDefinition.FLOAT, Double.class);
         put(DataTypeDefinition.DOUBLE, Double.class);
         put(DataTypeDefinition.BOOLEAN, Boolean.class);
+        // text stored as content, e.g. the compendial text of a collection; the suggestion keeps it as plain string
+        put(DataTypeDefinition.CONTENT, String.class);
     }};
 
     private final Map<Class<?>, Function<String, Object>> typeConverterMapping = new HashMap<>() {{
